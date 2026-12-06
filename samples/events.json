@@ -1,0 +1,156 @@
+{
+  "description": "Offline NetFlow v9 lifecycle sample: an exporter reuses Template ID 256 after restart with a changed layout. All record bytes are static hexadecimal samples; no network packets are sent.",
+  "offline_samples_only": true,
+  "events": [
+    {
+      "event_id": "old-template-256",
+      "type": "template",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 100,
+      "sys_uptime": 120000,
+      "unix_seconds": 1765000000,
+      "template_id": 256,
+      "kind": "template",
+      "fields": [
+        {"type": 1, "name": "IN_BYTES", "length": 4},
+        {"type": 8, "name": "IPV4_SRC_ADDR", "length": 4},
+        {"type": 11, "name": "L4_DST_PORT", "length": 2},
+        {"type": 7, "name": "L4_SRC_PORT", "length": 2},
+        {"type": 12, "name": "IPV4_DST_ADDR", "length": 4}
+      ]
+    },
+    {
+      "event_id": "old-flow-001",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 101,
+      "sys_uptime": 121000,
+      "template_id": 256,
+      "record_id": "old-flow-001",
+      "record": "0000022b0a00000a005030390a000014"
+    },
+    {
+      "event_id": "exporter-restart-boot-2",
+      "type": "restart",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "restart_id": "boot-2",
+      "boot_id": "boot-2",
+      "sequence": 0,
+      "sys_uptime": 0,
+      "unix_seconds": 1765000100,
+      "reason": "exporter_process_restart"
+    },
+    {
+      "event_id": "new-flow-before-template-001",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 1,
+      "sys_uptime": 1000,
+      "unix_seconds": 1765000101,
+      "template_id": 256,
+      "record_id": "new-flow-late-001",
+      "record": "000462d53c8abac0c0a80101c0a8010201bb1f90"
+    },
+    {
+      "event_id": "new-template-256-changed-layout",
+      "type": "template",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 2,
+      "sys_uptime": 1100,
+      "unix_seconds": 1765000102,
+      "template_id": 256,
+      "kind": "template",
+      "fields": [
+        {"type": 1, "name": "IN_BYTES", "length": 8},
+        {"type": 8, "name": "IPV4_SRC_ADDR", "length": 4},
+        {"type": 12, "name": "IPV4_DST_ADDR", "length": 4},
+        {"type": 7, "name": "L4_SRC_PORT", "length": 2},
+        {"type": 11, "name": "L4_DST_PORT", "length": 2}
+      ]
+    },
+    {
+      "event_id": "new-flow-after-template-002",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 3,
+      "sys_uptime": 1200,
+      "unix_seconds": 1765000103,
+      "template_id": 256,
+      "record_id": "new-flow-recovered-002",
+      "record": "000000024cb016ea0a0a00010a0a000200160035"
+    },
+    {
+      "event_id": "reordered-sequence-rollback-003",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 2,
+      "sys_uptime": 1250,
+      "unix_seconds": 1765000104,
+      "template_id": 256,
+      "record_id": "new-flow-reordered-003",
+      "record": "0000000000000064c0a80201c0a8020200501f90",
+      "note": "Late/duplicate datagram with sequence below the last observed sequence."
+    },
+    {
+      "event_id": "truncated-new-flow-004",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 4,
+      "sys_uptime": 1300,
+      "unix_seconds": 1765000105,
+      "template_id": 256,
+      "record_id": "new-flow-truncated-004",
+      "record": "000462d53c8abac0c0a8"
+    },
+    {
+      "event_id": "unknown-template-data-005",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 5,
+      "sys_uptime": 1400,
+      "unix_seconds": 1765000106,
+      "template_id": 999,
+      "record_id": "unknown-template-flow-005",
+      "record": "010203040506"
+    },
+    {
+      "event_id": "options-template-257",
+      "type": "options_template",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 6,
+      "sys_uptime": 1500,
+      "unix_seconds": 1765000107,
+      "template_id": 257,
+      "kind": "options_template",
+      "scope_fields": [
+        {"type": 2, "name": "INTERFACE", "length": 2}
+      ],
+      "fields": [
+        {"type": 34, "name": "SAMPLING_INTERVAL", "length": 4},
+        {"type": 35, "name": "SAMPLING_ALGORITHM", "length": 1}
+      ]
+    },
+    {
+      "event_id": "options-data-257-001",
+      "type": "data",
+      "exporter": "198.51.100.10",
+      "source_id": 1,
+      "sequence": 7,
+      "sys_uptime": 1600,
+      "unix_seconds": 1765000108,
+      "template_id": 257,
+      "record_id": "options-sampling-001",
+      "record": "00070000006402"
+    }
+  ]
+}
