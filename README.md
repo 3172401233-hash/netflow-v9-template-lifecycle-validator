@@ -37,6 +37,33 @@ python -m netflow_v9.cli samples/events.json
 python -m netflow_v9 samples/events.json
 ```
 
+高流量 JSONL 可逐行导入，并使用有界聚合报告：
+
+```bash
+python -m netflow_v9.cli large-events.jsonl \
+  --profile throughput \
+  --sample-limit 100 \
+  --diagnostic-sample-limit 100 \
+  --output report.json
+```
+
+`throughput` 模式保留全部无法解析记录、聚合计数、端口分布、端口对流量和模板代际归属；已解析记录只保留有限样本，重复的阻塞/恢复事件合并为带计数和样本 ID 的诊断步骤。默认 `audit` 模式仍保留每条记录的完整字段明细。
+
+仓库内置同时制造模板冲突、sequence 回退和 Exporter 重启的压力验证：
+
+```bash
+python tools/stress_validation.py \
+  --records 100000 \
+  --old-records 1000 \
+  --late-records 90000 \
+  --profile aggregate \
+  --max-rss-mb 256 \
+  --max-seconds 20 \
+  --max-recovery-seconds 10
+```
+
+该命令检查字节总量、端口计数、无法归属记录、生命周期事件顺序、耗时和峰值内存；任一阈值或准确率断言失败时返回非零退出码。
+
 `samples/events.json` 是完整的离线事件样本，包含旧模板、旧记录、重启、重启后模板晚到、布局覆盖、延迟重放、sequence 回退、截断记录、未知模板和 Options Template。
 
 JSON/JSONL 输入支持两种顶层形式：
@@ -84,8 +111,11 @@ JSON/JSONL 输入支持两种顶层形式：
 
 `process_events(events)` 和 CLI 输出同一个 JSON 报告，主要字段：
 
-- `records`：每条输入记录的最终状态、实际使用的模板版本/指纹、字段值、缺失字段和问题。
+- `records`：每条输入记录的最终状态、实际使用的模板版本/指纹、字段值、缺失字段、问题和 `attribution` 标记。
 - `unparsable_records`：无法完整解析的记录及原因。
+- `unattributed_records`：与 `unparsable_records` 相同的显式无法归属记录集合。
+- `statistics`：按字段类型累计的字节/包数、端口与协议直方图、端口对流量、按 Exporter/Source ID/boot epoch/模板版本划分的归属计数。
+- `record_retention`：报告采用 `full` 还是 `aggregate`，以及保留的样本和诊断上限。
 - `wrong_templates`：模板覆盖事件，以及会被旧模板错误解析的记录预览和纠正后字段。
 - `recovery_order`：按发生顺序排列的重启、隔离、阻塞、缓存、覆盖、延迟重放和回放完成步骤。
 - `sequence_events`：sequence 回退、环绕或重启重置记录。
@@ -93,13 +123,17 @@ JSON/JSONL 输入支持两种顶层形式：
 - `stream_states`：每个 `(Exporter, Source ID)` 的 boot epoch、重启次数和序列号水位。
 - `summary`：记录数、解析数、失败数、错误模板数和恢复步骤数。
 
+统计只纳入状态为 `parsed` 的记录；截断、模板缺失、重启取代等记录计入 `unattributed_records`，不会混入端口和字节基线。Options Template 的 scope 字段使用独立语义，不会被当作普通 `IN_PKTS` 字段累计。
+
 ## 代码结构
 
 - `netflow_v9/fields.py`：常见 v9 字段名、大端整数/IP/MAC 解码、记录切分。
 - `netflow_v9/wire.py`：v9 datagram、Template/Options Template/Data FlowSet 解析与离线构造器。
 - `netflow_v9/state_machine.py`：模板缓存、boot epoch、pending replay、sequence 判定和报告生成。
+- `netflow_v9/statistics.py`：字节/包计数、端口分布、端口对流量和模板代际归属聚合。
 - `netflow_v9/event_io.py`：JSON/JSONL 离线事件加载。
 - `netflow_v9/cli.py`：命令行回放入口。
+- `tools/stress_validation.py`：组合模板冲突、sequence 回退和重启的准确率/吞吐/内存验证。
 - `tests/`：字段解码、二进制协议、生命周期场景、CLI 样本回放测试。
 
 ## 离线样本声明

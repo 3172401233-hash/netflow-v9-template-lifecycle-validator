@@ -191,16 +191,18 @@ class DecodedField:
     display: Optional[str] = None
     role: str = "field"
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
+    def to_dict(self, include_raw: bool = True) -> Dict[str, Any]:
+        data = {
             "type": self.type,
             "name": self.name,
             "length": self.length,
             "role": self.role,
             "value": self.value,
             "display": self.display,
-            "raw_hex": self.raw_hex,
         }
+        if include_raw:
+            data["raw_hex"] = self.raw_hex
+        return data
 
 
 def decode_field(spec: FieldSpec, raw: bytes) -> DecodedField:

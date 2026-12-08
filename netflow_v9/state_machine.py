@@ -22,6 +22,7 @@ from .fields import (
     split_fixed_records,
 )
 from .wire import WireError, parse_datagram
+from .statistics import StatisticsAccumulator
 
 
 StreamKey = Tuple[str, int]
@@ -99,6 +100,20 @@ class TemplateDefinition:
             "refreshed": self.refreshed,
         }
 
+    def reference_dict(self) -> Dict[str, Any]:
+        return {
+            "template_id": self.template_id,
+            "kind": self.kind,
+            "version": self.version,
+            "epoch": self.epoch,
+            "status": self.status,
+            "checksum": self.checksum,
+            "record_size": self.record_size,
+            "field_count": len(self.data_fields),
+            "event_id": self.event_id,
+            "received_order": self.received_order,
+        }
+
 
 @dataclass
 class RecordResult:
@@ -123,6 +138,8 @@ class RecordResult:
     resolved_event_id: Optional[str] = None
     resolution: Optional[str] = None
     wrong_template_code: Optional[str] = None
+    stale_finding: Optional[Dict[str, Any]] = None
+    retained_for_report: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -140,13 +157,15 @@ class RecordResult:
             "parse_status": self.parse_status,
             "resolution": self.resolution,
             "resolved_event_id": self.resolved_event_id,
-            "usable_template": self.usable_template.to_dict() if self.usable_template else None,
+            "usable_template": self.usable_template.reference_dict() if self.usable_template else None,
             "fields": self.fields,
             "values": self.values,
             "missing_fields": self.missing_fields,
             "issues": self.issues,
             "wrong_template_code": self.wrong_template_code,
             "raw_hex": self.raw_hex,
+            "attribution": "attributed" if self.status == "parsed" else "unattributed",
+            "attribution_reason": self.parse_status,
         }
 
 
@@ -229,23 +248,80 @@ def _is_uint32_sequence_wrap(old_sequence: int, new_sequence: int) -> bool:
 class LifecycleProcessor:
     """Process a chronological stream of NetFlow v9 lifecycle events."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        record_mode: str = "full",
+        sample_limit: int = 0,
+        diagnostic_sample_limit: int = 100,
+    ) -> None:
         self.event_count = 0
         self.record_count = 0
         self.recovery_sequence = 0
         self.finalized = False
+        if record_mode not in ("full", "aggregate"):
+            raise LifecycleError("record_mode must be 'full' or 'aggregate'")
+        self.record_mode = record_mode
+        self.sample_limit = max(0, int(sample_limit))
+        self.diagnostic_sample_limit = max(0, int(diagnostic_sample_limit))
+        self.sample_results: List[RecordResult] = []
+        self.error_results: List[RecordResult] = []
+        self.statistics = StatisticsAccumulator()
 
         self.streams: Dict[StreamKey, StreamState] = {}
         self.exporter_generations: Dict[str, int] = {}
         self.active_templates: Dict[TemplateCacheKey, TemplateDefinition] = {}
         self.template_history: Dict[TemplateCacheKey, List[TemplateDefinition]] = {}
-        self.pending_records: List[PendingRecord] = []
+        self.pending_by_key: Dict[TemplateCacheKey, List[PendingRecord]] = {}
         self.results: List[RecordResult] = []
         self.wrong_templates: List[Dict[str, Any]] = []
         self.recovery_order: List[Dict[str, Any]] = []
         self.sequence_events: List[Dict[str, Any]] = []
         self.event_errors: List[Dict[str, Any]] = []
         self.handled_restart_ids: set = set()
+        self.stale_groups: Dict[Tuple[TemplateCacheKey, int, int], Dict[str, Any]] = {}
+        self.coalesced_recovery: Dict[Any, Dict[str, Any]] = {}
+        self.wrong_template_event_count = 0
+
+    def _add_wrong_template_finding(self, finding: Dict[str, Any]) -> None:
+        self.wrong_templates.append(finding)
+        self.wrong_template_event_count += 1
+
+    def _bounded_sample_ids(self, record_id: str, existing: Optional[List[str]] = None) -> List[str]:
+        if self.diagnostic_sample_limit == 0:
+            return existing or []
+        ids = list(existing or [])
+        if len(ids) < self.diagnostic_sample_limit:
+            ids.append(record_id)
+        return ids
+
+    @property
+    def pending_records(self) -> List[PendingRecord]:
+        return [pending for queue in self.pending_by_key.values() for pending in queue]
+
+    def _add_pending(self, pending: PendingRecord) -> None:
+        self.pending_by_key.setdefault(pending.cache_key, []).append(pending)
+
+    def _settle_result(self, result: RecordResult) -> None:
+        self.statistics.observe(result)
+        if self.record_mode == "full":
+            result.retained_for_report = True
+            return
+        if result.status == "parsed":
+            if self.sample_limit and len(self.sample_results) < self.sample_limit:
+                self.sample_results.append(result)
+                result.retained_for_report = True
+        else:
+            self.error_results.append(result)
+            result.retained_for_report = True
+
+    def _release_transient_details(self, result: RecordResult) -> None:
+        if self.record_mode != "aggregate" or result.retained_for_report:
+            return
+        result.fields = []
+        result.values = {}
+        result.missing_fields = []
+        result.issues = []
+        result.raw_hex = ""
 
     @staticmethod
     def stream_key(exporter: str, source_id: int) -> StreamKey:
@@ -391,6 +467,7 @@ class LifecycleProcessor:
         message: str,
         event: Optional[Dict[str, Any]] = None,
         order: Optional[int] = None,
+        coalesce_key: Any = None,
         **details: Any,
     ) -> Dict[str, Any]:
         self.recovery_sequence += 1
@@ -403,6 +480,22 @@ class LifecycleProcessor:
             "event_order": order if order is not None else self.event_count,
         }
         step.update(details)
+        if coalesce_key is not None and self.record_mode == "aggregate":
+            existing = self.coalesced_recovery.get(coalesce_key)
+            if existing is not None:
+                existing["occurrence_count"] = existing.get("occurrence_count", 1) + 1
+                existing["last_event_order"] = step["event_order"]
+                record_id = details.get("record_id")
+                if record_id is not None:
+                    existing["record_ids"] = self._bounded_sample_ids(
+                        str(record_id), existing.get("record_ids")
+                    )
+                return existing
+            step["occurrence_count"] = 1
+            record_id = details.get("record_id")
+            if record_id is not None and "record_ids" not in step:
+                step["record_ids"] = [str(record_id)]
+            self.coalesced_recovery[coalesce_key] = step
         self.recovery_order.append(step)
         return step
 
@@ -450,9 +543,11 @@ class LifecycleProcessor:
             )
 
         superseded_record_ids: List[str] = []
-        kept_pending: List[PendingRecord] = []
-        for pending in self.pending_records:
-            if pending.cache_key[:2] == prefix:
+        for cache_key, queue in list(self.pending_by_key.items()):
+            if cache_key[:2] != prefix:
+                continue
+            remaining_queue: List[PendingRecord] = []
+            for pending in queue:
                 pending.result.status = "unparsable"
                 pending.result.parse_status = "superseded_by_restart"
                 pending.result.issues.append(
@@ -461,9 +556,9 @@ class LifecycleProcessor:
                     )
                 )
                 superseded_record_ids.append(pending.result.record_id)
-            else:
-                kept_pending.append(pending)
-        self.pending_records = kept_pending
+                self._settle_result(pending.result)
+                self._mark_stale_finding_superseded(pending.result)
+            self.pending_by_key.pop(cache_key, None)
 
         return {
             "stream": [state.exporter, state.source_id],
@@ -484,7 +579,8 @@ class LifecycleProcessor:
         sequence, sys_uptime, unix_seconds = _metadata(event)
         restart_id = event.get("restart_id") or event.get("boot_id") or event.get("restart_event_id")
 
-        if restart_id and restart_id in self.handled_restart_ids:
+        restart_scope = (exporter, source_id if source_id is not None else "*", restart_id)
+        if restart_id and restart_scope in self.handled_restart_ids:
             self._add_recovery(
                 "duplicate_restart_ignored",
                 "RESTART_DUPLICATE",
@@ -498,7 +594,7 @@ class LifecycleProcessor:
         generation = self.exporter_generations.get(exporter, 0) + 1
         self.exporter_generations[exporter] = generation
         if restart_id:
-            self.handled_restart_ids.add(restart_id)
+            self.handled_restart_ids.add(restart_scope)
 
         if source_id is None:
             states = [state for state in self.streams.values() if state.exporter == exporter]
@@ -762,7 +858,7 @@ class LifecycleProcessor:
                 "layout_changes": layout_changes,
                 "recovery_action": "Discard the previous definition, activate the new layout, and reparse buffered records.",
             }
-            self.wrong_templates.append(finding)
+            self._add_wrong_template_finding(finding)
             self._add_recovery(
                 "template_overwritten",
                 "TEMPLATE_OVERWRITTEN",
@@ -803,6 +899,15 @@ class LifecycleProcessor:
 
         resolved = self._resolve_matching_pending(key, state.epoch, template, event_id, order)
         if resolved:
+            resolved_ids = [result.record_id for result in resolved]
+            if self.record_mode == "aggregate" and len(resolved_ids) > self.diagnostic_sample_limit:
+                recovery_record_ids = resolved_ids[: self.diagnostic_sample_limit]
+                record_id_count = len(resolved_ids)
+                record_ids_truncated = True
+            else:
+                recovery_record_ids = resolved_ids
+                record_id_count = len(resolved_ids)
+                record_ids_truncated = False
             self._add_recovery(
                 "late_template_replayed_records",
                 "LATE_TEMPLATE_RECOVERY",
@@ -813,7 +918,9 @@ class LifecycleProcessor:
                 order,
                 cache_key=list(key),
                 template_version=version,
-                record_ids=[result.record_id for result in resolved],
+                record_ids=recovery_record_ids,
+                record_id_count=record_id_count,
+                record_ids_truncated=record_ids_truncated,
             )
         return template
 
@@ -834,14 +941,11 @@ class LifecycleProcessor:
             "exporter": result.exporter,
             "source_id": result.source_id,
             "template_id": result.template_id,
-            "reason": (
-                "The record arrived in boot epoch {} but the only cached template for this ID "
-                "belongs to boot epoch {}; using it would misalign ports and counters.".format(
-                    result.epoch, old_template.epoch
-                )
-            ),
-            "cached_template": old_template.to_dict(),
-            "legacy_fields": [field.to_dict() for field in legacy_parse.fields],
+            "reason": "The record arrived after a restart but the cached template ID belongs to the previous boot epoch; applying that layout would misalign ports and counters.",
+            "current_boot_epoch": result.epoch,
+            "old_boot_epoch": old_template.epoch,
+            "cached_template": old_template.reference_dict(),
+            "legacy_field_count": len(legacy_parse.fields),
             "legacy_values": legacy_parse.values,
             "legacy_issues": legacy_parse.issues,
             "safe_action": "Block legacy decoding, buffer the raw record, and wait for a current-generation template.",
@@ -861,7 +965,7 @@ class LifecycleProcessor:
     ) -> None:
         parse = decode_record(raw, template.data_fields)
         result.usable_template = template
-        result.fields = [field.to_dict() for field in parse.fields]
+        result.fields = [field.to_dict(include_raw=False) for field in parse.fields]
         result.values = parse.values
         result.missing_fields = [spec.to_dict() for spec in parse.missing]
         result.issues = list(parse.issues)
@@ -873,21 +977,44 @@ class LifecycleProcessor:
         else:
             result.status = "parsed"
             result.parse_status = "complete" if not parse.issues else "complete_with_warnings"
+        self._settle_result(result)
 
     def _attach_correction(self, result: RecordResult) -> None:
-        for finding in self.wrong_templates:
-            if (
-                finding.get("kind") == "stale_record_misparse_risk"
-                and finding.get("record_id") == result.record_id
-            ):
-                finding["status"] = (
-                    "corrected_by_late_template" if result.status == "parsed" else "new_template_but_unparsable"
-                )
-                finding["corrected_template"] = (
-                    result.usable_template.to_dict() if result.usable_template else None
-                )
-                finding["corrected_fields"] = result.fields
-                finding["corrected_values"] = result.values
+        finding = result.stale_finding
+        if finding is None:
+            return
+        if finding.get("kind") == "stale_record_misparse_risk_group":
+            if result.status == "parsed":
+                finding["recovered_record_count"] += 1
+                finding["status"] = "corrected_by_late_template"
+                if finding.get("corrected_preview") is None:
+                    finding["corrected_preview"] = {
+                        "record_id": result.record_id,
+                        "template": result.usable_template.reference_dict() if result.usable_template else None,
+                        "values": result.values,
+                    }
+            else:
+                finding["unparsable_record_count"] += 1
+                finding["status"] = "new_template_but_unparsable"
+            return
+        finding["status"] = (
+            "corrected_by_late_template" if result.status == "parsed" else "new_template_but_unparsable"
+        )
+        finding["corrected_template"] = (
+            result.usable_template.reference_dict() if result.usable_template else None
+        )
+        finding["corrected_fields"] = result.fields
+        finding["corrected_values"] = result.values
+
+    def _mark_stale_finding_superseded(self, result: RecordResult) -> None:
+        finding = result.stale_finding
+        if finding is None:
+            return
+        if finding.get("kind") == "stale_record_misparse_risk_group":
+            finding["superseded_record_count"] += 1
+            finding["status"] = "superseded_by_restart"
+            return
+        finding["status"] = "superseded_by_restart"
 
     def _resolve_matching_pending(
         self,
@@ -898,9 +1025,13 @@ class LifecycleProcessor:
         order: int,
     ) -> List[RecordResult]:
         resolved: List[RecordResult] = []
+        queue = self.pending_by_key.get(key, [])
+        if not queue:
+            return resolved
+
         remaining: List[PendingRecord] = []
-        for pending in self.pending_records:
-            if pending.cache_key != key or pending.epoch != epoch:
+        for pending in queue:
+            if pending.epoch != epoch:
                 remaining.append(pending)
                 continue
 
@@ -909,27 +1040,26 @@ class LifecycleProcessor:
                     pending.result, pending.raw, template, "late_template", event_id
                 )
                 self._attach_correction(pending.result)
+                self._release_transient_details(pending.result)
                 resolved.append(pending.result)
                 continue
 
             chunks = split_fixed_records(pending.raw, template.data_fields)
-            result_index = next(
-                index
-                for index, candidate in enumerate(self.results)
-                if candidate is pending.result
-            )
             if not chunks:
                 pending.result.status = "unparsable"
                 pending.result.parse_status = "empty_payload"
                 pending.result.issues.append("Data FlowSet payload contains no records")
+                self._settle_result(pending.result)
                 resolved.append(pending.result)
                 continue
 
             first_raw = chunks[0][0]
+            pending.result.raw_hex = first_raw.hex()
             self._apply_template_to_result(
                 pending.result, first_raw, template, "late_template_payload", event_id
             )
             self._attach_correction(pending.result)
+            self._release_transient_details(pending.result)
             resolved.append(pending.result)
 
             for extra_index, (chunk, _offset, _complete) in enumerate(chunks[1:], start=2):
@@ -946,12 +1076,20 @@ class LifecycleProcessor:
                     sys_uptime=pending.result.sys_uptime,
                     epoch=pending.result.epoch,
                 )
-                self.results.insert(result_index + extra_index - 1, extra)
+                self._store_result(extra)
                 self._apply_template_to_result(extra, chunk, template, "late_template_payload", event_id)
+                self._release_transient_details(extra)
                 resolved.append(extra)
 
-        self.pending_records = remaining
+        if remaining:
+            self.pending_by_key[key] = remaining
+        else:
+            self.pending_by_key.pop(key, None)
         return resolved
+
+    def _store_result(self, result: RecordResult) -> None:
+        if self.record_mode == "full":
+            self.results.append(result)
 
     def _record_inputs(self, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         inputs: List[Dict[str, Any]] = []
@@ -1032,42 +1170,83 @@ class LifecycleProcessor:
             sys_uptime=sys_uptime,
             epoch=epoch,
         )
-        self.results.append(result)
+        self._store_result(result)
         key = self.cache_key(exporter, source_id, template_id)
         template = self.active_templates.get(key)
 
         if template is None:
             result.status = "pending"
             result.parse_status = "awaiting_template"
-            self.pending_records.append(PendingRecord(result, raw, key, epoch, is_payload))
+            self._add_pending(PendingRecord(result, raw, key, epoch, is_payload))
             history = self.template_history.get(key, [])
             old_template = history[-1] if history else None
             if old_template is not None:
-                finding = self._stale_template_finding(result, old_template, raw)
-                self.wrong_templates.append(finding)
-                result.wrong_template_code = finding["code"]
+                if self.record_mode == "full":
+                    finding = self._stale_template_finding(result, old_template, raw)
+                    self._add_wrong_template_finding(finding)
+                    result.wrong_template_code = finding["code"]
+                    result.stale_finding = finding
+                else:
+                    group_key = (key, epoch, old_template.version)
+                    group = self.stale_groups.get(group_key)
+                    if group is None:
+                        preview = self._stale_template_finding(result, old_template, raw)
+                        group = {
+                            "kind": "stale_record_misparse_risk_group",
+                            "code": "STALE_TEMPLATE_AFTER_RESTART",
+                            "severity": "error",
+                            "exporter": exporter,
+                            "source_id": source_id,
+                            "template_id": template_id,
+                            "current_boot_epoch": epoch,
+                            "old_boot_epoch": old_template.epoch,
+                            "cached_template": old_template.reference_dict(),
+                            "blocked_record_count": 0,
+                            "recovered_record_count": 0,
+                            "unparsable_record_count": 0,
+                            "superseded_record_count": 0,
+                            "sample_record_ids": [],
+                            "legacy_preview": {
+                                "record_id": preview["record_id"],
+                                "legacy_values": preview["legacy_values"],
+                                "legacy_issues": preview["legacy_issues"],
+                            },
+                            "status": "blocked_pending_new_template",
+                            "corrected_preview": None,
+                        }
+                        self.stale_groups[group_key] = group
+                        self.wrong_templates.append(group)
+                    group["blocked_record_count"] += 1
+                    group["sample_record_ids"] = self._bounded_sample_ids(
+                        record_id, group["sample_record_ids"]
+                    )
+                    self.wrong_template_event_count += 1
+                    result.wrong_template_code = "STALE_TEMPLATE_AFTER_RESTART"
+                    result.stale_finding = group
                 self._add_recovery(
                     "stale_template_use_blocked",
                     "STALE_TEMPLATE_BLOCKED",
-                    "Record {} would have used old template v{}; decoding was blocked and bytes were buffered.".format(
-                        record_id, old_template.version
+                    "Record would have used old template v{}; decoding was blocked and bytes were buffered.".format(
+                        old_template.version
                     ),
                     {"event_id": event_id},
                     order,
                     record_id=record_id,
                     cache_key=list(key),
                     old_template_version=old_template.version,
-                    wrong_template_code=finding["code"],
+                    wrong_template_code="STALE_TEMPLATE_AFTER_RESTART",
+                    coalesce_key=("stale_template_blocked", key, epoch, old_template.version),
                 )
             else:
                 self._add_recovery(
                     "record_buffered_waiting_for_template",
                     "RECORD_BUFFERED",
-                    "Record {} is buffered until template {} is received.".format(record_id, template_id),
+                    "Record is buffered until template {} is received.".format(template_id),
                     {"event_id": event_id},
                     order,
                     record_id=record_id,
                     cache_key=list(key),
+                    coalesce_key=("record_buffered", key, epoch),
                 )
             return result
 
@@ -1082,6 +1261,7 @@ class LifecycleProcessor:
                 record_id=record_id,
                 issues=result.issues,
             )
+        self._release_transient_details(result)
         return result
 
     def _handle_data(self, event: Dict[str, Any], order: int) -> List[RecordResult]:
@@ -1235,30 +1415,49 @@ class LifecycleProcessor:
         if self.finalized:
             return
         unresolved: List[str] = []
-        for result in self.results:
-            if result.status == "pending":
+        for queue in self.pending_by_key.values():
+            for pending in queue:
+                result = pending.result
+                if result.status != "pending":
+                    continue
                 result.status = "unparsable"
                 result.parse_status = "template_missing"
                 result.issues.append("No current-generation template was received before replay ended")
                 unresolved.append(result.record_id)
+                self._settle_result(result)
         if unresolved:
+            if self.record_mode == "aggregate" and len(unresolved) > self.diagnostic_sample_limit:
+                unresolved_ids = unresolved[: self.diagnostic_sample_limit]
+                unresolved_count = len(unresolved)
+                unresolved_truncated = True
+            else:
+                unresolved_ids = unresolved
+                unresolved_count = len(unresolved)
+                unresolved_truncated = False
             self._add_recovery(
                 "replay_incomplete",
                 "RECOVERY_INCOMPLETE",
                 "Records still cannot be parsed because no usable template arrived.",
                 None,
                 self.event_count,
-                record_ids=unresolved,
+                record_ids=unresolved_ids,
+                record_id_count=unresolved_count,
+                record_ids_truncated=unresolved_truncated,
             )
         self.finalized = True
 
     def report(self) -> Dict[str, Any]:
         self.finalize()
+        if self.record_mode == "full":
+            audit_results = self.results
+        else:
+            audit_results = self.sample_results + self.error_results
         ordered_results = sorted(
-            self.results, key=lambda result: (result.arrival_order, result.suborder, result.record_id)
+            audit_results, key=lambda result: (result.arrival_order, result.suborder, result.record_id)
         )
         records = [result.to_dict() for result in ordered_results]
         unparsable = [record for record in records if record["status"] != "parsed"]
+        statistics = self.statistics.to_dict()
 
         templates: Dict[str, Any] = {}
         for key, history in self.template_history.items():
@@ -1273,22 +1472,36 @@ class LifecycleProcessor:
             "{}|{}".format(state.exporter, state.source_id): state.to_dict()
             for state in self.streams.values()
         }
-        parsed_count = sum(1 for record in records if record["status"] == "parsed")
         return {
             "schema": "netflow-v9-template-lifecycle-report/1.0",
             "summary": {
                 "events_processed": self.event_count,
-                "records_total": len(records),
-                "records_parsed": parsed_count,
-                "records_unparsable": len(unparsable),
-                "wrong_template_findings": len(self.wrong_templates),
+                "records_total": self.statistics.record_total,
+                "records_parsed": self.statistics.records_parsed,
+                "records_unparsable": self.statistics.records_unparsable,
+                "records_attributed": self.statistics.records_parsed,
+                "records_unattributed": self.statistics.records_unparsable,
+                "attribution_rate": statistics["attribution"]["attribution_rate"],
+                "wrong_template_findings": self.wrong_template_event_count,
+                "wrong_template_diagnostic_groups": len(self.wrong_templates),
                 "recovery_steps": len(self.recovery_order),
+                "recovery_occurrences": self.recovery_sequence,
                 "sequence_events": len(self.sequence_events),
                 "event_errors": len(self.event_errors),
                 "restarts": sum(state.restart_count for state in self.streams.values()),
             },
             "records": records,
             "unparsable_records": unparsable,
+            "unattributed_records": unparsable,
+            "record_retention": {
+                "mode": self.record_mode,
+                "retained_record_details": len(records),
+                "parsed_sample_limit": self.sample_limit,
+                "all_unparsable_retained": True,
+                "complete_record_details": self.record_mode == "full",
+                "diagnostic_sample_limit": self.diagnostic_sample_limit,
+            },
+            "statistics": statistics,
             "wrong_templates": self.wrong_templates,
             "recovery_order": self.recovery_order,
             "sequence_events": self.sequence_events,
@@ -1298,17 +1511,23 @@ class LifecycleProcessor:
         }
 
 
-def process_events(
-    events: List[Dict[str, Any]],
+def process_event_stream(
+    events: Any,
     processor: Optional[LifecycleProcessor] = None,
     strict: bool = False,
+    record_mode: str = "full",
+    sample_limit: int = 0,
+    diagnostic_sample_limit: int = 100,
 ) -> Dict[str, Any]:
-    """Process an event list and return the final JSON-serializable report."""
-    active_processor = processor or LifecycleProcessor()
+    active_processor = processor or LifecycleProcessor(
+        record_mode=record_mode,
+        sample_limit=sample_limit,
+        diagnostic_sample_limit=diagnostic_sample_limit,
+    )
     for index, event in enumerate(events):
         try:
             active_processor.process_event(event)
-        except LifecycleError as exc:
+        except (LifecycleError, ValueError, KeyError, TypeError) as exc:
             active_processor.event_errors.append(
                 {
                     "index": index,
@@ -1320,3 +1539,22 @@ def process_events(
                 raise
     active_processor.finalize()
     return active_processor.report()
+
+
+def process_events(
+    events: List[Dict[str, Any]],
+    processor: Optional[LifecycleProcessor] = None,
+    strict: bool = False,
+    record_mode: str = "full",
+    sample_limit: int = 0,
+    diagnostic_sample_limit: int = 100,
+) -> Dict[str, Any]:
+    """Process an event list and return the final JSON-serializable report."""
+    return process_event_stream(
+        events,
+        processor=processor,
+        strict=strict,
+        record_mode=record_mode,
+        sample_limit=sample_limit,
+        diagnostic_sample_limit=diagnostic_sample_limit,
+    )

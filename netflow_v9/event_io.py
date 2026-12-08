@@ -50,3 +50,37 @@ def load_events(source: Union[str, Path, TextIO]) -> List[Dict[str, Any]]:
                 return value
         return [data]
     raise ValueError("event input must be a JSON list or an object containing an events list")
+
+
+def iter_jsonl_events(text: str):
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError("invalid JSONL on line {}: {}".format(line_number, exc)) from exc
+        if not isinstance(event, dict):
+            raise ValueError("JSONL line {} must contain an event object".format(line_number))
+        yield event
+
+
+def iter_jsonl_file(path: Union[str, Path]):
+    path = Path(str(path))
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid JSONL on line {}: {}".format(line_number, exc)) from exc
+            if not isinstance(event, dict):
+                raise ValueError("JSONL line {} must contain an event object".format(line_number))
+            yield event
+
+
+def is_jsonl_source(source: Union[str, Path]) -> bool:
+    return Path(str(source)).suffix.lower() in (".jsonl", ".ndjson")

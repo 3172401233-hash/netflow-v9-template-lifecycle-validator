@@ -11,6 +11,7 @@ from .state_machine import (
     LifecycleProcessor,
     TemplateDefinition,
     process_events,
+    process_event_stream,
 )
 from .wire import (
     build_data_flowset,
@@ -35,4 +36,5 @@ __all__ = [
     "load_events",
     "parse_datagram",
     "process_events",
+    "process_event_stream",
 ]
